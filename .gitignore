@@ -1,0 +1,14 @@
+.atl
+
+# Private RiskShip inputs and trained artifacts
+/datos/
+/data/
+/datasets/
+*.parquet
+*.feather
+*.npz
+/exports/*.pickle
+/exports/*.pkl
+/.env
+/.env.*
+!/.env.example
