@@ -11,6 +11,9 @@ __pycache__/
 # Jupyter
 .ipynb_checkpoints/
 
+# AutoGluon
+AutogluonModels/
+
 # Private RiskShip inputs and trained artifacts
 /datos/
 /data/
