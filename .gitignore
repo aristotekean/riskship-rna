@@ -14,6 +14,10 @@ __pycache__/
 # AutoGluon
 AutogluonModels/
 
+# GP local artifacts
+results/**/private_models/
+results/notebook_smoke/
+
 # Private RiskShip inputs and trained artifacts
 /datos/
 /data/
