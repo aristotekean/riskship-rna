@@ -43,6 +43,7 @@ Para entrenar o hacer inferencia con datos reales, usa archivos autorizados en t
 | `notebooks/rna_shipment_loss.ipynb` | Exploración, limpieza, entrenamiento y evaluación del modelo de pérdida (RNA). |
 | `notebooks/gp_shipment_loss.ipynb` | Notebook autocontenido del enfoque de programación genética. |
 | `notebooks/anfis_shipment_loss.ipynb` | Sistema neuro-difuso (ANFIS, Takagi-Sugeno) con la misma limpieza, partición y métricas que la RNA; exporta sus figuras a `informe/figuras/anfis/`. |
+| `notebooks/ml_shipment_loss.ipynb` | Algoritmos clásicos de aprendizaje automático con AutoGluon (LightGBM, CatBoost, XGBoost, bosque aleatorio, *extra trees*, regresión logística; sin redes neuronales), con la misma limpieza, partición y métricas que la RNA; exporta sus figuras a `informe/figuras/ml/`. |
 | `AutogluonModels/` | Artefactos de los modelos entrenados (generados, excluidos del control de versiones). |
 | `export_model.py` | Exporta el mejor predictor por semilla como un único pickle autocontenido en `exports/`. |
 | `predict_risk.py` | Puntúa envíos (JSON o filas del dataset) con el pickle exportado y marca los que superan el umbral de riesgo. |
@@ -389,6 +390,67 @@ ANFIS_N_SEEDS=2 ANFIS_MAX_EPOCHS=3 ANFIS_RULE_GRID=4,8 ANFIS_FIGURES_DIR=<output
   uv run jupyter nbconvert --to notebook --execute notebooks/anfis_shipment_loss.ipynb \
   --output-dir <output-dir> --output executed.ipynb
 ```
+
+## Aprendizaje automático clásico (ML)
+
+El cuarto enfoque, en `notebooks/ml_shipment_loss.ipynb`, entrena con
+AutoGluon **solo algoritmos clásicos**, sin redes neuronales ni *deep
+learning*: LightGBM, CatBoost y XGBoost (*gradient boosting*), bosque
+aleatorio y *extra trees* (*bagging*) y una regresión logística como línea
+base lineal, más el `WeightedEnsemble_L2` que AutoGluon ajusta sobre ellos en
+validación (un promedio ponderado, no una red). Hereda del notebook RNA la
+exploración, la limpieza (`preprocess` copiado tal cual), las 13 variables, la
+partición temporal, las cinco semillas (42-46) y las métricas; lo único que
+cambia es `hyperparameters` en `TabularPredictor.fit`, que enumera esas
+familias y nada más (el notebook comprueba que ningún modelo entrenado sea una
+red). La semilla se pasa por modelo, porque cada biblioteca la nombra distinto
+(`seed`, `random_seed`, `random_state`). Se usan los hiperparámetros por
+defecto de cada familia, sin búsqueda ni *bagging* con pliegues.
+
+| Métrica test (media ± DE, cinco semillas) | ML (conjunto) | RNA reportada | ANFIS reportado |
+|---|---:|---:|---:|
+| PR-AUC | 0,7789 ± 0,0008 | 0,7496 ± 0,0020 | 0,7529 ± 0,0012 |
+| ROC-AUC | 0,8406 ± 0,0007 | 0,8241 ± 0,0020 | 0,8231 ± 0,0008 |
+| Recall (umbral 0,5) | 0,5557 ± 0,0047 | 0,5339 ± 0,0136 | 0,5617 ± 0,0067 |
+| Precisión (umbral 0,5) | 0,7952 ± 0,0059 | 0,7568 ± 0,0157 | 0,7253 ± 0,0073 |
+| F1 (umbral 0,5) | 0,6542 ± 0,0015 | 0,6259 ± 0,0044 | 0,6330 ± 0,0015 |
+| Tasa de falsos positivos (0,5) | 0,0650 ± 0,0029 | 0,0781 ± 0,0089 | 0,0966 ± 0,0047 |
+| Recall@20 % | 0,5300 ± 0,0006 | 0,5060 ± 0,0024 | 0,5030 ± 0,0023 |
+
+PR-AUC de validación 0,7989 ± 0,0013. Modelo de referencia: semilla 43 (mejor
+validación), PR-AUC de test 0,7798, matriz de confusión al 0,5: TN 13 516,
+FP 991, FN 2 880, TP 3 702. Cada semilla entrena en unos 20 s con el tope por
+defecto de 600 s.
+
+PR-AUC de test por modelo individual (media ± DE entre semillas):
+CatBoost 0,7666 ± 0,0012, LightGBM 0,7528 ± 0,0000, regresión logística
+0,7398 ± 0,0002, XGBoost 0,6614 ± 0,0000, *extra trees* 0,6557 ± 0,0005,
+bosque aleatorio 0,6510 ± 0,0008. El conjunto supera por poco al mejor modelo
+individual (CatBoost) y ambos superan a la RNA y al ANFIS por más que la
+dispersión entre semillas. Que la regresión logística quede tan cerca de los
+árboles indica que gran parte de la señal es aditiva; que XGBoost y los
+árboles de *bagging* queden muy por debajo con la configuración por defecto
+dice más de cómo cada biblioteca codifica las categóricas de alta cardinalidad
+(`BRAND_NAME`, `DOM_DOMAIN_ID`) que de la técnica en sí. Las cifras vienen de
+la ejecución de referencia del notebook con sus valores por defecto; si se vuelve
+a correr y cambian, esta tabla se actualiza en el mismo commit. La precisión
+1,000 en el 1 % superior del ranking y `DOM_DOMAIN_ID` al frente de la
+importancia por permutación comparten la sospecha del artefacto
+`DOM_DOMAIN_ID` descrita más arriba y no deben leerse como señal real.
+
+```bash
+uv run jupyter nbconvert --to notebook --execute --inplace notebooks/ml_shipment_loss.ipynb
+# prueba rápida, fuera de notebooks/ y sin tocar las figuras del informe:
+ML_TIME_LIMIT=60 ML_N_SEEDS=2 ML_FIGURES_DIR=<output-dir>/figuras \
+  uv run jupyter nbconvert --to notebook --execute notebooks/ml_shipment_loss.ipynb \
+  --output-dir <output-dir> --output executed.ipynb
+```
+
+| Variable | Efecto |
+|---|---|
+| `ML_TIME_LIMIT` | Segundos (600 por defecto) que limitan el entrenamiento de AutoGluon **por semilla**, repartidos entre sus modelos. |
+| `ML_N_SEEDS` | Número de semillas a entrenar (5 por defecto). |
+| `ML_FIGURES_DIR` | Directorio al que se exporta cada figura a 300 dpi (`informe/figuras/ml/` por defecto, con prefijo `ml_`). |
 
 ## Cómo reextraer los datos
 
