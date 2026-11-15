@@ -399,8 +399,9 @@ learning*: LightGBM, CatBoost y XGBoost (*gradient boosting*), bosque
 aleatorio y *extra trees* (*bagging*) y una regresión logística como línea
 base lineal, más el `WeightedEnsemble_L2` que AutoGluon ajusta sobre ellos en
 validación (un promedio ponderado, no una red). Hereda del notebook RNA la
-exploración, la limpieza (`preprocess` copiado tal cual), las 13 variables, la
-partición temporal, las cinco semillas (42-46) y las métricas; lo único que
+limpieza (`preprocess` copiado tal cual), las 13 variables, la partición
+temporal, las cinco semillas (42-46) y las métricas, sin repetir la
+exploración ni las figuras descriptivas; lo único que
 cambia es `hyperparameters` en `TabularPredictor.fit`, que enumera esas
 familias y nada más (el notebook comprueba que ningún modelo entrenado sea una
 red). La semilla se pasa por modelo, porque cada biblioteca la nombra distinto
@@ -424,7 +425,7 @@ defecto de 600 s.
 
 PR-AUC de test por modelo individual (media ± DE entre semillas):
 CatBoost 0,7666 ± 0,0012, LightGBM 0,7528 ± 0,0000, regresión logística
-0,7398 ± 0,0002, XGBoost 0,6614 ± 0,0000, *extra trees* 0,6557 ± 0,0005,
+0,7393 ± 0,0003, XGBoost 0,6614 ± 0,0000, *extra trees* 0,6557 ± 0,0005,
 bosque aleatorio 0,6510 ± 0,0008. El conjunto supera por poco al mejor modelo
 individual (CatBoost) y ambos superan a la RNA y al ANFIS por más que la
 dispersión entre semillas. Que la regresión logística quede tan cerca de los
