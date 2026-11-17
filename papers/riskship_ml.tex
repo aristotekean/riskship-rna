@@ -1,0 +1,937 @@
+% RiskShip -- solución con algoritmos clásicos de aprendizaje automático
+% (gradient boosting, bagging y regresión logística con AutoGluon), formato IEEE.
+% Compilar con pdfLaTeX:
+%   cd papers && Rscript -e 'tinytex::pdflatex("riskship_ml.tex")'
+% En Overleaf: subir este archivo y la carpeta figuras/.
+%
+% Todas las cifras del ML provienen de la ejecución versionada de
+% notebooks/ml_shipment_loss.ipynb (5 semillas, valores por defecto) y de
+% README.md ("Aprendizaje automático clásico (ML)"); las de la RNA, de
+% README.md ("Protocolo experimental y resultados (RNA)") y del informe
+% informe/riskship_rna.tex; las del ANFIS, de papers/riskship_anfis.tex; las
+% del GP, de papers/riskship_gp.tex. Las figuras se generan con
+% python papers/build_ml_figures.py: la comparación a partir de esas tablas,
+% y las demás copiadas de informe/figuras/ml/, exportadas por el notebook. No
+% se editan a mano.
+\documentclass[conference]{IEEEtran}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[spanish,es-tabla,es-nodecimaldot,es-noshorthands]{babel}
+\usepackage{amsmath}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{cite}
+\usepackage{graphicx}
+\usepackage{url}
+
+\graphicspath{{figuras/}}
+
+% Nombres de columnas del conjunto de datos (admite guiones bajos).
+\newcommand{\col}[1]{\texttt{\detokenize{#1}}}
+
+\renewcommand{\IEEEkeywordsname}{Palabras clave}
+
+\begin{document}
+
+\title{RiskShip: Priorización Inteligente de Envíos con Riesgo de Falla\\
+{\large Solución con algoritmos clásicos de aprendizaje automático}}
+
+\author{\IEEEauthorblockN{Kevin Bueno S. y Lizeth Portela L.}
+\IEEEauthorblockA{\textit{Departamento de Ingeniería, Pontificia Universidad Javeriana}\\
+Bogotá D.C., Colombia\\
+bueno.kevin@javeriana.edu.co, portelali@javeriana.edu.co}}
+
+\maketitle
+
+\begin{abstract}
+RiskShip es un agente de priorización que estima el riesgo de pérdida de un
+envío en el momento de su creación, antes del despacho, y ordena los casos para
+que un equipo con capacidad limitada revise primero los más críticos. Este
+artículo presenta la cuarta técnica del proyecto: una línea base de algoritmos
+clásicos de aprendizaje automático, sin redes neuronales, entrenada con
+AutoGluon sobre el mismo conjunto de datos, las mismas 13 variables, la misma
+partición temporal y el mismo protocolo de cinco semillas que la red neuronal
+(RNA), el clasificador simbólico evolucionado con programación genética (GP) y
+el sistema neuro-difuso (ANFIS). Se entrenan tres implementaciones de
+\textit{gradient boosting} (LightGBM, CatBoost, XGBoost), dos de
+\textit{bagging} de árboles (bosque aleatorio, \textit{extra trees}) y una
+regresión logística, con los hiperparámetros por defecto de cada familia, y
+un promedio ponderado ajustado en validación los combina. En el mes de prueba
+el conjunto alcanza un PR-AUC de 0,779~$\pm$~0,001 y un ROC-AUC de
+0,841~$\pm$~0,001, frente a 0,753~$\pm$~0,001 y 0,823~$\pm$~0,001 del ANFIS,
+0,750~$\pm$~0,002 y 0,824~$\pm$~0,002 de la RNA y 0,639~$\pm$~0,034 y
+0,773~$\pm$~0,019 del GP sobre el mismo \textit{holdout}: supera a las tres
+técnicas anteriores por más que la dispersión entre semillas, con la menor
+dispersión de las cuatro y unos 17~s de entrenamiento por semilla. CatBoost es
+el mejor modelo individual (0,767) y la regresión logística queda a solo
+0,027 de él, lo que indica que buena parte de la señal es aditiva. La
+importancia por permutación vuelve a señalar al dominio del producto (caída de
+PR-AUC de 0,173), de modo que el artefacto de extracción sospechado condiciona
+a las cuatro técnicas por igual.
+\end{abstract}
+
+\begin{IEEEkeywords}
+gradient boosting, CatBoost, LightGBM, bosques aleatorios, regresión
+logística, AutoML, priorización de riesgo, logística, partición temporal
+\end{IEEEkeywords}
+
+\section{Introducción}
+
+Las plataformas de comercio electrónico operan redes logísticas en las que un
+envío atraviesa centros de \textit{fulfillment}, \textit{cross-docking},
+transporte intermedio y última milla. La capacidad humana de monitoreo es
+limitada, de modo que el valor de un modelo no está solo en clasificar bien,
+sino en concentrar la atención en la fracción de casos con mayor riesgo. En la
+literatura, el riesgo en cadenas de suministro se ha abordado con redes
+neuronales~\cite{bortolini,ye}, con métodos evolutivos~\cite{nezamoddini} y
+con mecanismos de votación entre clasificadores~\cite{ifac2022}; en datos
+tabulares de tamaño medio, sin embargo, la evidencia comparativa reciente
+señala de forma consistente a los conjuntos de árboles como la referencia que
+cualquier técnica nueva debe superar~\cite{grinsztajn,shwartz}. La
+Sección~\ref{sec:estado} amplía esta revisión.
+
+RiskShip formula el problema como una clasificación binaria (el envío se
+pierde o no) resuelta a través de un puntaje continuo de riesgo que ordena los
+casos. Las tres entregas anteriores del proyecto resolvieron esa tarea con
+redes neuronales~\cite{informe_rna}, con programación genética~\cite{paper_gp}
+y con un sistema neuro-difuso~\cite{paper_anfis}. Las tres compartieron
+limpieza, partición temporal, conjunto de prueba, semillas y métricas, lo que
+hizo directa su comparación; pero ninguna respondió una pregunta previa: ¿qué
+nivel alcanzan en ese mismo protocolo los algoritmos clásicos que la práctica
+industrial usa por defecto sobre datos tabulares? Sin esa línea base, un
+PR-AUC de 0,75 no se sabe si es bueno o mediocre. Este artículo la establece:
+seis algoritmos sin redes neuronales (tres de \textit{gradient boosting}, dos
+de \textit{bagging} y uno lineal) entrenados con AutoGluon~\cite{autogluon}
+con sus hiperparámetros por defecto, más el promedio ponderado que AutoGluon
+ajusta sobre ellos.
+
+\textbf{Alcance.} Igual que en las entregas anteriores, la tarea se acota a
+predecir la \emph{pérdida} en el \emph{momento de creación} del envío. Los
+modelos se evalúan con el mismo protocolo que la RNA, el GP y el ANFIS
+(misma limpieza, misma partición temporal, mismo conjunto de prueba, cinco
+semillas y mismas métricas) para que la comparación sea directa. Ninguna de
+las tres técnicas anteriores se reentrenó: sus cifras son las publicadas en
+el repositorio del proyecto. No se buscaron hiperparámetros ni se apilaron
+modelos en varios niveles: el objetivo es medir la configuración por defecto,
+que es la que un equipo obtendría sin esfuerzo de ajuste.
+
+\section{Estado del arte}
+\label{sec:estado}
+
+\subsection{Conjuntos de árboles para datos tabulares}
+
+Breiman~\cite{breiman} introdujo los bosques aleatorios: muchos árboles
+profundos entrenados sobre remuestreos con reemplazo y subconjuntos aleatorios
+de variables, cuyo promedio reduce la varianza de cada árbol. Geurts
+\textit{et al.}~\cite{geurts} llevaron la aleatorización más lejos en los
+\textit{extra trees}, que eligen también el umbral de cada corte al azar. El
+\textit{gradient boosting} sigue la estrategia opuesta: árboles poco profundos
+ajustados en secuencia, cada uno sobre el gradiente del error del anterior.
+XGBoost~\cite{xgboost} lo hizo escalable y regularizado; LightGBM~\cite{lightgbm}
+aceleró la búsqueda de cortes con histogramas y crecimiento por hoja;
+CatBoost~\cite{catboost} atacó el sesgo que introducen las variables
+categóricas con estadísticas ordenadas de la etiqueta. En comparaciones
+amplias sobre datos tabulares de tamaño medio, Grinsztajn
+\textit{et al.}~\cite{grinsztajn} y Shwartz-Ziv y Armon~\cite{shwartz}
+encuentran que estos conjuntos de árboles siguen superando a las redes
+profundas sin un ajuste cuidadoso, y McElfresh
+\textit{et al.}~\cite{mcelfresh} muestran que la ventaja depende de
+propiedades del conjunto de datos (irregularidad de las variables,
+cardinalidad, tamaño), lo que justifica medirla en cada aplicación en lugar
+de suponerla.
+
+\subsection{Variables categóricas de alta cardinalidad}
+
+Los árboles necesitan una representación numérica o un tratamiento nativo de
+las categorías. Micci-Barreca~\cite{micci} propuso codificar cada categoría por
+su tasa objetivo suavizada; Prokhorenkova \textit{et al.}~\cite{catboost}
+señalaron la fuga que esa codificación introduce cuando se calcula con las
+mismas filas que luego se entrenan y la corrigieron con permutaciones
+ordenadas. LightGBM agrupa las categorías por su gradiente en cada corte, y
+XGBoost y scikit-learn~\cite{sklearn} dependen de una codificación previa
+(\textit{one-hot} o códigos enteros). En RiskShip dos variables tienen miles
+de categorías (\col{DOM_DOMAIN_ID}, 2\,764; \col{BRAND_NAME}, 22\,761), de
+modo que la codificación elegida por cada biblioteca no es un detalle: la
+Sección~\ref{sec:categoricas} muestra que explica la mayor parte de la
+diferencia entre familias.
+
+\subsection{Selección de conjuntos y AutoML}
+
+Caruana \textit{et al.}~\cite{caruana} propusieron construir un conjunto a
+partir de una biblioteca de modelos ya entrenados añadiendo, con reemplazo,
+el modelo que más mejora una métrica en validación; el resultado es un
+promedio ponderado con pesos enteros normalizados. AutoGluon~\cite{autogluon}
+adopta ese procedimiento como última capa de su apilamiento
+(\texttt{WeightedEnsemble}) y lo combina con configuraciones por defecto
+afinadas para cada familia; Erickson \textit{et al.} muestran que, sin
+búsqueda de hiperparámetros, ese diseño supera a otros sistemas de AutoML en
+la mayoría de los conjuntos de referencia. Fernández-Delgado
+\textit{et al.}~\cite{delgado} ya habían observado que, entre 179
+clasificadores sobre 121 conjuntos, los bosques aleatorios y las máquinas de
+soporte vectorial dominaban; una década después el \textit{gradient
+boosting} ocupa ese lugar~\cite{grinsztajn}. RiskShip usa AutoGluon como
+marco de ejecución, no como búsqueda: el conjunto de modelos es fijo y la
+única decisión que toma el sistema es el peso de cada uno.
+
+\subsection{Aprendizaje automático en riesgo logístico}
+
+De Leeuw \textit{et al.}~\cite{deleeuw} predicen la pérdida de paquetes en la
+última milla con modelos profundos y no profundos y concluyen que los
+segundos son competitivos y más explicables; Zhang
+\textit{et al.}~\cite{zhang2026} proponen una red tabular para el retraso en
+comercio electrónico y la comparan con \textit{boosting}. En ambos casos los
+conjuntos de árboles son la línea base contra la que se mide la propuesta,
+que es exactamente el papel que este artículo les asigna dentro de RiskShip.
+
+\subsection{Evaluación bajo desbalance y fuga de información}
+
+Davis y Goadrich~\cite{davis} demuestran que una curva domina en el espacio
+ROC si y solo si domina en el espacio precisión-exhaustividad, y que este
+último es más informativo cuando la clase positiva es minoritaria; Saito y
+Rehmsmeier~\cite{saito} lo confirman empíricamente. Kaufman
+\textit{et al.}~\cite{kaufman} formalizan la fuga de información como el uso
+de datos que no están legítimamente disponibles en el momento de la
+predicción. Ambas líneas sustentan el protocolo compartido de RiskShip: la
+precisión promedio como métrica principal y criterio de parada temprana y de
+selección, la partición temporal por mes y la exclusión de las columnas de la
+Tabla~\ref{tab:fuga}.
+
+\section{Motivación y contextualización del problema}
+
+\subsection{Problema de aplicación}
+
+La aplicación considera una operación logística de comercio electrónico. El
+equipo adoptó una prevalencia operacional de referencia del 0,1\,\% en la
+primera entrega~\cite{informe_rna}; es una estimación de contexto, no una
+estadística medida en este conjunto. Cada pérdida implica reembolso,
+reposición y deterioro de la confianza del comprador. El equipo que puede
+intervenir (verificar el empaque, reforzar el seguimiento, cambiar la ruta)
+tiene una capacidad fija, muy inferior al volumen diario. La pregunta
+operativa no es ``¿se perderá este envío?'' sino ``¿cuáles de los envíos
+creados hoy merecen la atención disponible?''. Un puntaje de riesgo que
+ordene los envíos la resuelve directamente.
+
+Los datos disponibles son una muestra de casos y controles: se conservaron las
+pérdidas y solo una fracción de los envíos sin pérdida, de modo que la tasa de
+positivos de la muestra (24,3\,\% en bruto, 37\,\% tras la limpieza) no es la
+real. Esto condiciona qué métricas se trasladan a la operación
+(Sección~\ref{sec:alcance}).
+
+\subsection{Pregunta y objetivo}
+
+Para esta entrega la pregunta se concreta así: \emph{¿qué calidad de
+priorización alcanzan los algoritmos clásicos, con su configuración por
+defecto y sin redes neuronales, bajo el protocolo de RiskShip, y cómo se
+sitúan frente a la RNA, el GP y el ANFIS?} El objetivo es triple: (i) medir el
+desempeño del conjunto y de cada familia sobre el mismo \textit{holdout}
+temporal, con cinco semillas; (ii) explicar las diferencias entre familias a
+partir de cómo cada biblioteca trata las categóricas de alta cardinalidad; y
+(iii) caracterizar el costo computacional y la dependencia de la variable de
+dominio del producto, sobre la que pesa una sospecha de artefacto de
+extracción~\cite{informe_rna,paper_gp,paper_anfis}.
+
+\section{Descripción de la tarea}
+
+\subsection{Especificación}
+
+\textbf{Entrada.} Un registro de artículo de envío con las 13 variables
+conocidas en la creación: seis categóricas (\col{PICKING_TYPE},
+\col{SHP_LG_FACILITY_ID}, \col{DOM_DOMAIN_ID}, \col{ORD_CATEGORY_NAME_L1},
+\col{BRAND_NAME}, \col{TIPO_BULKY}), seis numéricas (\col{PESO_TOTAL_KG},
+\col{DIM_MAX_CM}, \col{VALOR_TOTAL_USD}, \col{CANTIDAD_ITEMS},
+\col{RATIO_SVC_MES_ANTERIOR}, \col{ES_BULKY}) y el día de la semana derivado
+de \col{date_status_0}. Ninguna fecha absoluta es admisible: permitiría
+reaprender el sesgo de madurez de la etiqueta descrito abajo.
+
+\textbf{Salida.} Un puntaje en $[0,1]$, la probabilidad de la clase
+``perdido'' que devuelve el conjunto ponderado, que ordena los artículos; y
+una decisión binaria con umbral 0,5, el mismo punto operativo de la RNA y el
+ANFIS. El puntaje está en la escala de la muestra y no es una probabilidad
+de producción.
+
+\textbf{Exclusiones por fuga de información.} El análisis de la primera
+entrega~\cite{informe_rna} identificó columnas que no existen al crear el
+envío o que codifican la etiqueta por la forma en que se extrajeron las
+clases; esta entrega hereda íntegramente esas exclusiones
+(Tabla~\ref{tab:fuga}). Además se eliminan las filas con nulos en peso,
+dimensión, valor, cantidad o fecha de inicio (casi todas perdidas, un
+artefacto de extracción) y los meses recientes cuya etiqueta aún no ha
+madurado: se conservan los meses con ambas clases presentes y se descartan
+los finales cuya tasa de pérdida es inferior a la mitad de la mediana
+mensual. La función de limpieza del \textit{notebook} de esta entrega es una
+copia literal de la del \textit{notebook} de la RNA, de modo que los cuatro
+enfoques ven exactamente las mismas filas.
+
+\begin{table}[htbp]
+\caption{Fuentes de fuga de información heredadas del protocolo RNA}
+\label{tab:fuga}
+\centering
+\footnotesize
+\begin{tabular}{>{\raggedright\arraybackslash}p{0.35\linewidth}>{\raggedright\arraybackslash}p{0.53\linewidth}}
+\toprule
+\textbf{Fuente} & \textbf{Motivo}\\
+\midrule
+Causa, clasificación y reembolso de la pérdida (9 columnas) & No nulas en el 100\,\% de las filas perdidas y en el 0\,\% del resto\\
+\col{status_0..10},\newline \col{date_status_1..10} & Línea de tiempo posterior a la creación\\
+\col{DATEPARAMETER} & Igual al inicio del envío si no se perdió; unos 9 días posterior si se perdió\\
+\col{LG_REGION} & La misma instalación recibe nombres de región distintos según la clase\\
+\col{SHIPMENT_ID}, \col{ITE_ITEM_ID} & Identificadores, no atributos\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Caracterización como agente racional y SMA}
+
+Con la plantilla PEAS, la \emph{medida de desempeño} de RiskShip es la
+fracción de pérdidas reales que caen dentro del grupo revisado dada una
+capacidad fija (Recall@$K$), junto con el costo de los falsos positivos; su
+\emph{entorno} es el flujo de envíos recién creados, parcialmente observable
+(solo los 13 atributos de la especificación son visibles), estocástico y
+secuencial; sus \emph{actuadores} son la lista ordenada y la marca de
+``revisar'' que recibe el equipo humano, que conserva la decisión final; y sus
+\emph{sensores} son los atributos del envío en la creación.
+
+En la arquitectura del proyecto el puntaje no lo produce un único modelo, sino
+un conjunto de agentes evaluadores (la RNA, el GP, el ANFIS y ahora el
+conjunto clásico) que comparten entrada y contrato de salida, de modo que un
+coordinador pueda consultarlos, compararlos o combinarlos, y un agente humano
+cierre el ciclo revisando casos y realimentando etiquetas. En ese sistema
+multiagente (SMA) el módulo clásico es el evaluador de referencia: el que fija
+el nivel que los demás deben igualar para justificar su costo o su
+complejidad, y el que, por su propia construcción, ya es un comité de seis
+evaluadores con un coordinador (el promedio ponderado) que decide cuánto
+escuchar a cada uno.
+
+\subsection{Alcance y restricciones}
+\label{sec:alcance}
+
+Las restricciones se mantienen iguales a las de las entregas anteriores.
+(a)~\textbf{Nivel de artículo:} una fila es un artículo, no un envío (cerca de
+246\,000 envíos en 262\,317 filas); las métricas son por artículo y ningún
+\col{SHIPMENT_ID} aparece en dos particiones. (b)~\textbf{Casos y
+controles:} la exhaustividad, la tasa de falsos positivos y el ROC-AUC no
+dependen directamente de la prevalencia, pero su traslado a la operación
+requiere que el muestreo preserve las distribuciones de puntajes dentro de
+cada clase, supuesto que los artefactos de extracción ponen en duda. La
+precisión, el PR-AUC, Recall@$K$ y Precision@$K$ dependen de la prevalencia
+y describen solo la calidad del orden dentro de la muestra; la mejora sobre
+el azar nunca es comparable con producción, pues su techo es $1/\pi$, cerca
+de 3 en la muestra y cerca de 1\,000 en producción. (c)~\textbf{Puntaje sin
+calibrar:} la probabilidad del conjunto está en la escala de la muestra y el
+umbral 0,5 es el de la muestra. (d)~\textbf{\textit{Holdout} conocido:} el
+mes de prueba ya se había observado al evaluar las tres técnicas anteriores;
+esta es una comparación con \textit{holdout} fijo, no una validación ciega
+nueva. (e)~\textbf{Regla de madurez retrospectiva:} la selección de meses usa
+las etiquetas del conjunto completo; define la cohorte, no es una política
+operativa validada. (f)~\textbf{Configuración por defecto:} no se buscaron
+hiperparámetros ni se usó \textit{bagging} con pliegues ni apilamiento de
+varios niveles; el resultado acota por abajo lo que estas familias pueden
+dar, no por arriba.
+
+\section{Solución con algoritmos clásicos}
+
+\subsection{Familias de modelos}
+
+\texttt{TabularPredictor}, el punto de entrada de AutoGluon, entrena por
+defecto varias familias, incluidas redes neuronales. Aquí el diccionario de
+hiperparámetros enumera de forma explícita seis modelos y nada más, y el
+\textit{notebook} verifica tras el entrenamiento que ningún modelo sea una
+red: \texttt{GBM} (LightGBM~\cite{lightgbm}), \texttt{CAT}
+(CatBoost~\cite{catboost}) y \texttt{XGB} (XGBoost~\cite{xgboost}), tres
+implementaciones de \textit{gradient boosting} sobre árboles; \texttt{RF}
+(bosque aleatorio~\cite{breiman}) y \texttt{XT} (\textit{extra
+trees}~\cite{geurts}), de scikit-learn~\cite{sklearn}; y \texttt{LR}
+(regresión logística) como línea base lineal. La Tabla~\ref{tab:config}
+resume la configuración por defecto que AutoGluon asigna a cada uno. Los
+tres modelos de \textit{boosting} tienen un presupuesto nominal de 10\,000
+árboles y se detienen antes por parada temprana en la partición de
+validación; los dos de \textit{bagging} usan 300 árboles con un tope de
+15\,000 hojas por árbol; la regresión logística usa penalización L2 con
+$C = 1$ y el optimizador L-BFGS.
+
+\begin{table}[htbp]
+\caption{Configuración por defecto de AutoGluon para cada modelo y tratamiento de las categóricas}
+\label{tab:config}
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{llp{0.42\linewidth}}
+\toprule
+\textbf{Modelo} & \textbf{Hiperparámetros} & \textbf{Categóricas}\\
+\midrule
+CatBoost & 10\,000 iter., tasa 0,05, parada temprana & Nativas: estadísticas ordenadas de la etiqueta\\
+LightGBM & 10\,000 iter., tasa 0,05, parada temprana & Nativas: agrupación por gradiente en cada corte\\
+XGBoost & 10\,000 iter., tasa 0,1, parada temprana & \textit{One-hot} de hasta 100 niveles por variable\\
+Bosque aleatorio & 300 árboles, 15\,000 hojas máx., \textit{bootstrap} & Códigos enteros (orden arbitrario)\\
+\textit{Extra trees} & 300 árboles, 15\,000 hojas máx., \textit{bootstrap} & Códigos enteros (orden arbitrario)\\
+Regresión logística & L2, $C=1$, L-BFGS, cuantiles para asimétricas & \textit{One-hot} de hasta 10\,000 niveles\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Tratamiento de las categóricas por biblioteca}
+\label{sec:categoricas}
+
+Las seis categóricas llegan a AutoGluon como columnas de tipo
+\texttt{category} y cada modelo las recibe como su biblioteca lo exige
+(Tabla~\ref{tab:config}, última columna). CatBoost y LightGBM las consumen de
+forma nativa: CatBoost sustituye cada categoría por estadísticas de la
+etiqueta calculadas sobre una permutación de las filas anteriores, lo que
+evita que una fila vea su propia etiqueta~\cite{catboost}; LightGBM agrupa
+en cada corte las categorías según su gradiente acumulado. XGBoost recibe
+una codificación \textit{one-hot} limitada a los 100 niveles más frecuentes
+de cada variable: \col{DOM_DOMAIN_ID} y \col{BRAND_NAME} pierden así miles
+de categorías, que colapsan en un resto indistinguible. El bosque aleatorio
+y los \textit{extra trees} reciben las categorías como códigos enteros en un
+orden arbitrario, de modo que un corte ``código $<$ 1\,500'' agrupa dominios
+sin relación alguna. La regresión logística usa \textit{one-hot} de hasta
+10\,000 niveles por variable, cubre por tanto casi todas las categorías, y
+transforma por cuantiles las numéricas asimétricas antes de estandarizar.
+Esta asimetría de tratamiento es deliberada: es la configuración por defecto
+que un equipo obtiene de cada biblioteca, y la Sección~\ref{sec:resultados}
+muestra que ordena casi por sí sola a las seis familias.
+
+\subsection{Conjunto ponderado}
+
+Sobre los seis modelos AutoGluon construye \texttt{WeightedEnsemble\_L2}
+con la selección de conjuntos de Caruana \textit{et al.}~\cite{caruana}:
+partiendo de un conjunto vacío, añade con reemplazo, en cada paso, el modelo
+cuya inclusión más aumenta la precisión promedio en validación, y el peso de
+cada modelo es su número de apariciones normalizado. El resultado es una
+combinación lineal de las probabilidades de los modelos base,
+\begin{equation}
+\hat{p} = \sum_{m} w_m\,\hat{p}_m,\qquad \sum_m w_m = 1,\ w_m \geq 0,
+\label{eq:ensemble}
+\end{equation}
+no una red ni un modelo nuevo. Es el modelo que \texttt{predict\_proba}
+devuelve por defecto y el que se reporta como ``ML (conjunto)''. En el
+modelo de referencia (semilla 43) los pesos son CatBoost 0,474, LightGBM
+0,211, bosque aleatorio 0,158 y \textit{extra trees} 0,158; XGBoost y la
+regresión logística reciben peso cero.
+
+\subsection{Protocolo de entrenamiento y semillas}
+
+La partición de validación temporal se pasa de forma explícita
+(\texttt{tuning\_data}) en lugar de dejar que AutoGluon separe su propia
+reserva interna de \texttt{train}: esa reserva se tomaría al azar, mezclaría
+meses y no respetaría el orden temporal. AutoGluon la usa para la parada
+temprana del \textit{boosting}, para ordenar los modelos y para ajustar los
+pesos del conjunto. La métrica es la precisión promedio
+(\texttt{average\_precision}), no la exactitud: con cerca de un tercio de
+positivos, un modelo que siempre predijera ``no perdido'' ya obtendría dos
+tercios de exactitud sin servir para nada.
+
+El entrenamiento se repite con cinco semillas (42 a 46). La partición y el
+conjunto de prueba son los mismos en todas las corridas; lo único que cambia
+es la semilla de cada biblioteca (submuestreo de filas y columnas en los
+árboles, orden de las permutaciones en CatBoost). Como cada biblioteca nombra
+distinto su parámetro de semilla (\texttt{seed} en LightGBM y XGBoost,
+\texttt{random\_seed} en CatBoost, \texttt{random\_state} en scikit-learn)
+y AutoGluon no ofrece una semilla global en esta versión, el
+\textit{notebook} la traduce por modelo. El tope de tiempo es de 600~s por
+semilla, repartido entre los modelos, y ningún modelo lo alcanza.
+
+\section{Validación experimental}
+
+\subsection{Datos y partición}
+\label{sec:datos}
+
+Se usa el mismo conjunto unificado de la RNA: 262\,317 filas y 58 columnas,
+con la etiqueta binaria \col{is_lost}. Tras los filtros de la Sección~IV
+quedan 165\,002 filas de 2025-09 a 2026-03. La partición es temporal
+(Tabla~\ref{tab:particion}): los meses más antiguos entrenan y los dos más
+recientes validan y prueban. Todas las filas de un envío comparten fecha de
+inicio, de modo que ningún envío queda repartido entre particiones; el código
+lo verifica en cada ejecución.
+
+\begin{table}[htbp]
+\caption{Partición temporal de los datos limpios (idéntica a la de la RNA, el GP y el ANFIS)}
+\label{tab:particion}
+\centering
+\footnotesize
+\begin{tabular}{lcrrr}
+\toprule
+\textbf{Partición} & \textbf{Meses} & \textbf{Filas} & \textbf{Envíos} & \textbf{Positivos}\\
+\midrule
+Entrenamiento & 2025-09 a 2026-01 & 125\,082 & 112\,303 & 39,0\,\%\\
+Validación & 2026-02 & 18\,831 & 17\,297 & 31,6\,\%\\
+Prueba & 2026-03 & 21\,089 & 19\,506 & 31,2\,\%\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Protocolo}
+
+El protocolo replica el de la RNA: cinco semillas sobre la misma partición;
+media y desviación estándar muestral ($\mathrm{ddof}=1$) sobre el mes de
+prueba; análisis detallado con la semilla de mejor PR-AUC en validación,
+nunca en prueba. Las métricas son PR-AUC, ROC-AUC, exhaustividad, precisión,
+F1 y tasa de falsos positivos de la clase ``perdido'' en el umbral 0,5, y
+Recall@$K$ y Precision@$K$ para $K \in \{1, 5, 10, 20\}$\,\% con el mismo
+desempate estable de la RNA. Además se reporta el PR-AUC de prueba de cada
+modelo individual en las cinco semillas, para que la lectura por familia no
+dependa de una sola corrida. El conjunto, la RNA y el ANFIS comparten el
+umbral 0,5 sobre una salida en $[0,1]$, de modo que exhaustividad, precisión
+y F1 sí son comparables entre ellos en el mismo punto operativo; el GP usa
+su umbral de F1 óptimo en validación. Ninguna técnica anterior se reentrenó:
+sus cifras provienen de los informes
+previos~\cite{informe_rna,paper_gp,paper_anfis}.
+
+\subsection{Reproducibilidad}
+
+El \textit{notebook} ejecutado, con todas las tablas y figuras, está
+versionado en el repositorio de RiskShip:
+\begin{quote}
+\footnotesize
+\url{https://github.com/aristotekean/riskship-rna}
+\end{quote}
+bajo \path{notebooks/ml_shipment_loss.ipynb}; la versión revisada es el
+commit \texttt{127d9cc}. El entorno registrado usa Python 3.12, AutoGluon
+1.6.3, LightGBM 4.7.0, CatBoost 1.2.10, XGBoost 3.3.0, scikit-learn 1.9.1 y
+pandas 2.3.3, fijados en \texttt{uv.lock}; las tres bibliotecas de
+\textit{boosting} se agregaron como extras de \texttt{autogluon-tabular},
+pues la pila de la RNA solo incluía los motores neuronales. Con el conjunto
+de datos original, la ejecución completa se lanza desde la raíz del
+repositorio con:
+
+{\footnotesize
+\begin{verbatim}
+uv run jupyter nbconvert --to notebook \
+  --execute --inplace \
+  notebooks/ml_shipment_loss.ipynb
+\end{verbatim}
+}
+Las variables de entorno \texttt{ML\_N\_SEEDS} y \texttt{ML\_TIME\_LIMIT}
+permiten una prueba de humo, que no es un resultado reportable. Las figuras
+de este artículo se reconstruyen con
+\texttt{python papers/build\_ml\_figures.py}, que copia las que exporta el
+\textit{notebook} y dibuja la comparación a partir de las tablas publicadas;
+no entrena modelos. La ejecución completa tarda menos de dos minutos en CPU.
+
+\subsection{Resultados}
+\label{sec:resultados}
+
+\textbf{Por semilla.} La Tabla~\ref{tab:semillas} muestra las cinco corridas
+del conjunto ponderado. El PR-AUC de prueba va de 0,7781 (semilla 46) a
+0,7798 (semilla 43), un rango de 0,002, y cada semilla entrena sus seis
+modelos y el conjunto en 17 a 18~s. La semilla con mejor validación (43,
+PR-AUC 0,8009) es también la mejor en prueba, pero con una dispersión de
+0,0008 el orden entre semillas no es informativo.
+
+\begin{table*}[htbp]
+\caption{Conjunto ponderado: validación, prueba y costo por semilla}
+\label{tab:semillas}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{lrrrrrrrrr}
+\toprule
+& \textbf{PR-AUC} & \multicolumn{7}{c}{\textbf{Prueba}} & \textbf{Tiempo}\\
+\cmidrule(lr){3-9}
+\textbf{Semilla} & \textbf{val.} & \textbf{PR-AUC} & \textbf{ROC-AUC} & \textbf{Exhaust.} & \textbf{Precisión} & \textbf{F1} & \textbf{TFP} & \textbf{Recall@20\,\%} & \textbf{(s)}\\
+\midrule
+42 & 0,7982 & 0,7796 & 0,8410 & 0,5492 & 0,8042 & 0,6527 & 0,0607 & 0,5296 & 18,4\\
+43 & \textbf{0,8009} & 0,7798 & 0,8415 & 0,5624 & 0,7888 & 0,6567 & 0,0683 & 0,5310 & 16,8\\
+44 & 0,7987 & 0,7785 & 0,8400 & 0,5568 & 0,7912 & 0,6536 & 0,0667 & 0,5299 & 17,5\\
+45 & 0,7992 & 0,7783 & 0,8402 & 0,5545 & 0,7952 & 0,6534 & 0,0648 & 0,5295 & 17,2\\
+46 & 0,7975 & 0,7781 & 0,8401 & 0,5553 & 0,7963 & 0,6543 & 0,0645 & 0,5299 & 16,6\\
+\midrule
+Media & 0,7989 & 0,7789 & 0,8406 & 0,5557 & 0,7952 & 0,6542 & 0,0650 & 0,5300 & 17,3\\
+Desv. est. & 0,0013 & 0,0008 & 0,0007 & 0,0047 & 0,0059 & 0,0015 & 0,0029 & 0,0006 & 0,7\\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\textbf{Por modelo.} La Tabla~\ref{tab:modelos} y la Fig.~\ref{fig:modelos}
+muestran el PR-AUC de prueba de cada modelo individual en las cinco
+semillas. Las seis familias se separan en tres grupos que coinciden con el
+tratamiento de las categóricas de la Sección~\ref{sec:categoricas}: los dos
+\textit{boosting} con categóricas nativas (CatBoost 0,767, LightGBM 0,753)
+y, a 0,014 del segundo, la regresión logística con \textit{one-hot} casi
+completo (0,739); después, a más de 0,07 de distancia, XGBoost con
+\textit{one-hot} truncado a 100 niveles (0,661) y los dos \textit{bagging}
+con códigos enteros (0,656 y 0,651). El conjunto supera al mejor modelo
+individual en 0,012, y la contribución de los modelos débiles no es nula:
+el bosque aleatorio y los \textit{extra trees} reciben peso 0,158 cada uno en
+el modelo de referencia pese a su PR-AUC individual, mientras que XGBoost y
+la regresión logística, con mejor PR-AUC que ellos, reciben cero; la
+selección de Caruana premia la diversidad de errores, no el desempeño
+aislado. LightGBM y XGBoost son idénticos en las cinco semillas (desviación
+0,0000): con sus parámetros por defecto, la semilla no interviene en ningún
+submuestreo.
+
+\begin{table}[htbp]
+\caption{PR-AUC de prueba de cada modelo en las cinco semillas, PR-AUC de validación y tiempo de ajuste del modelo de referencia (semilla 43)}
+\label{tab:modelos}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrr}
+\toprule
+\textbf{Modelo} & \textbf{PR-AUC prueba} & \textbf{PR-AUC val.} & \textbf{Tiempo (s)} & \textbf{Peso}\\
+\midrule
+Conjunto ponderado & 0,7789 $\pm$ 0,0008 & 0,8009 & 0,2 & ---\\
+CatBoost & 0,7666 $\pm$ 0,0012 & 0,7863 & 5,8 & 0,474\\
+LightGBM & 0,7528 $\pm$ 0,0000 & 0,7662 & 3,2 & 0,211\\
+Regresión logística & 0,7393 $\pm$ 0,0003 & 0,7408 & 1,8 & 0\\
+XGBoost & 0,6614 $\pm$ 0,0000 & 0,6916 & 1,6 & 0\\
+\textit{Extra trees} & 0,6557 $\pm$ 0,0005 & 0,6996 & 1,0 & 0,158\\
+Bosque aleatorio & 0,6510 $\pm$ 0,0008 & 0,7071 & 2,6 & 0,158\\
+\bottomrule
+\multicolumn{5}{l}{El tiempo del conjunto es el de ajustar sus pesos; su peso es la suma.}\\
+\end{tabular}
+\end{table}
+
+\textbf{Agregado y comparación.} La Tabla~\ref{tab:comparacion} resume las
+cuatro técnicas sobre el mismo mes de prueba. El conjunto obtiene un PR-AUC
+de 0,7789~$\pm$~0,0008 y un ROC-AUC de 0,8406~$\pm$~0,0007, frente a
+0,7529~$\pm$~0,0012 y 0,8231~$\pm$~0,0008 del ANFIS y 0,7496~$\pm$~0,0020 y
+0,8241~$\pm$~0,0020 de la RNA; la diferencia en PR-AUC con la RNA (+0,029)
+es más de diez veces la suma de ambas desviaciones, y la de ROC-AUC
+(+0,017) más de seis veces, de modo que la ventaja no es ruido de
+entrenamiento. En el umbral común 0,5 el conjunto tiene mayor exhaustividad
+que la RNA (0,556 frente a 0,534) y a la vez mayor precisión (0,795 frente
+a 0,757), con una tasa de falsos positivos menor (0,065 frente a 0,078):
+mejora en los dos ejes a la vez, no solo mueve el punto operativo. Frente al
+GP la diferencia es de 0,140 en PR-AUC y 0,067 en ROC-AUC. La referencia de
+PR-AUC para un orden aleatorio es la tasa de positivos, 0,312.
+
+\begin{table}[htbp]
+\caption{Métricas en el conjunto de prueba, media $\pm$ desviación estándar sobre cinco semillas (mismo holdout temporal)}
+\label{tab:comparacion}
+\centering
+\scriptsize
+\setlength{\tabcolsep}{2pt}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Métrica} & \textbf{ML (conjunto)} & \textbf{ANFIS}$^{a}$ & \textbf{RNA}$^{a}$ & \textbf{GP}$^{a}$\\
+\midrule
+PR-AUC & 0,7789 $\pm$ 0,0008 & 0,7529 $\pm$ 0,0012 & 0,7496 $\pm$ 0,0020 & 0,6393 $\pm$ 0,0338\\
+ROC-AUC & 0,8406 $\pm$ 0,0007 & 0,8231 $\pm$ 0,0008 & 0,8241 $\pm$ 0,0020 & 0,7734 $\pm$ 0,0186\\
+Exhaustividad$^{b}$ & 0,5557 $\pm$ 0,0047 & 0,5617 $\pm$ 0,0067 & 0,5339 $\pm$ 0,0136 & 0,6732 $\pm$ 0,0408\\
+Precisión$^{b}$ & 0,7952 $\pm$ 0,0059 & 0,7253 $\pm$ 0,0073 & 0,7568 $\pm$ 0,0157 & 0,5506 $\pm$ 0,0369\\
+F1$^{b}$ & 0,6542 $\pm$ 0,0015 & 0,6330 $\pm$ 0,0015 & 0,6259 $\pm$ 0,0044 & 0,6039 $\pm$ 0,0129\\
+TFP$^{b}$ & 0,0650 $\pm$ 0,0029 & 0,0966 $\pm$ 0,0047 & 0,0781 $\pm$ 0,0089 & ---\\
+\midrule
+Recall@1\,\% & 0,0321 $\pm$ 0,0000 & 0,0321 $\pm$ 0,0000 & 0,0321 $\pm$ 0,0000 & 0,0270 $\pm$ 0,0034\\
+Recall@5\,\% & 0,1599 $\pm$ 0,0001 & 0,1601 $\pm$ 0,0000 & 0,1581 $\pm$ 0,0006 & 0,1343 $\pm$ 0,0127\\
+Recall@10\,\% & 0,3124 $\pm$ 0,0006 & 0,3107 $\pm$ 0,0007 & 0,3019 $\pm$ 0,0020 & 0,2595 $\pm$ 0,0172\\
+Recall@20\,\% & 0,5300 $\pm$ 0,0006 & 0,5030 $\pm$ 0,0023 & 0,5060 $\pm$ 0,0024 & 0,4450 $\pm$ 0,0199\\
+\midrule
+Precision@1\,\% & 1,0000 $\pm$ 0,0000 & 1,0000 $\pm$ 0,0000 & 1,0000 $\pm$ 0,0000 & 0,8427 $\pm$ 0,1061\\
+Precision@5\,\% & 0,9985 $\pm$ 0,0008 & 1,0000 $\pm$ 0,0000 & 0,9873 $\pm$ 0,0038 & 0,8387 $\pm$ 0,0796\\
+Precision@10\,\% & 0,9749 $\pm$ 0,0017 & 0,9696 $\pm$ 0,0021 & 0,9421 $\pm$ 0,0061 & 0,8099 $\pm$ 0,0537\\
+Precision@20\,\% & 0,8270 $\pm$ 0,0009 & 0,7849 $\pm$ 0,0036 & 0,7895 $\pm$ 0,0037 & 0,6944 $\pm$ 0,0311\\
+\bottomrule
+\multicolumn{5}{l}{$^{a}$ Cifras publicadas en el repositorio; ninguna técnica anterior se reentrenó.}\\
+\multicolumn{5}{l}{$^{b}$ ML, ANFIS y RNA con umbral 0,5; GP con umbral de F1 óptimo en validación.}\\
+\end{tabular}
+\end{table}
+
+\textbf{Calidad del orden.} Con cerca de un tercio de positivos, ni un orden
+perfecto captura más de $K/0{,}312$ de las pérdidas al revisar el $K$\,\%
+(0,032, 0,160, 0,320 y 0,641). El conjunto llega al 100\,\% de ese techo en
+el 1\,\% y el 5\,\%, al 98\,\% en el 10\,\% y al 83\,\% en el 20\,\%; el
+ANFIS, al 100\,\%, 100\,\%, 97\,\% y 78\,\%, y la RNA al 100\,\%, 99\,\%,
+94\,\% y 79\,\%. La ventaja del conjunto se concentra, por tanto, en la
+franja del 10\,\% al 20\,\%, donde la cima ocupada por el artefacto de
+dominio ya se agotó y el orden depende de la señal restante; en el 20\,\%
+captura 0,530 de las pérdidas con una precisión de 0,827, frente a 0,506 y
+0,790 de la RNA. Precision@1\,\% es exactamente 1,000 en las cinco semillas,
+con desviación cero, igual que en las dos técnicas anteriores.
+
+\textbf{Modelo de referencia.} La semilla 43 (PR-AUC de validación 0,8009)
+es el modelo de referencia. En prueba obtiene PR-AUC 0,7798 y ROC-AUC
+0,8415; su matriz de confusión en 0,5 tiene 13\,516 verdaderos negativos,
+991 falsos positivos, 2\,880 falsos negativos y 3\,702 verdaderos positivos.
+La Fig.~\ref{fig:ganancia} muestra su curva de ganancia. Proyectado a la
+prevalencia de referencia del 0,1\,\% con la exhaustividad y la tasa de
+falsos positivos de cada umbral, y bajo el supuesto de que los negativos
+muestreados representan a los reales, el umbral 0,5 revisaría el 6,9\,\% de
+los envíos para capturar el 56\,\% de las pérdidas (una pérdida real por
+cada 122 revisados, 8,2 veces el azar), frente al 9,5\,\% y una por cada 170
+del ANFIS y al 7,5\,\% y una por cada 142 de la RNA para una captura
+similar; el puntaje que marca el 10\,\% superior de la muestra (0,754)
+revisaría el 0,40\,\% para capturar el 31\,\% (una por cada 13, 77 veces el
+azar), y el del 20\,\% (0,536), el 5,0\,\% para capturar el 53\,\% (una por
+cada 95). Los umbrales del 1\,\% y el 5\,\% superiores tienen tasa de falsos
+positivos cero o casi cero en la muestra y proyectan precisiones de 1,0 y
+0,44, cifras que no deben leerse como reales por el motivo que sigue.
+
+\textbf{Importancia por permutación.} Barajar \col{DOM_DOMAIN_ID} en prueba
+reduce el PR-AUC del modelo de referencia en 0,173; \col{CANTIDAD_ITEMS}, en
+0,080; \col{SHP_LG_FACILITY_ID}, en 0,068; \col{ORD_CATEGORY_NAME_L1}, en
+0,054; \col{BRAND_NAME}, en 0,039; \col{PESO_TOTAL_KG}, en 0,024;
+\col{PICKING_TYPE}, en 0,011; las seis restantes, en menos de 0,007 cada una.
+El orden de las cinco primeras coincide con el de la RNA (dominio
+0,197~\cite{informe_rna}) y el ANFIS (0,247~\cite{paper_anfis}), con una
+magnitud algo menor para el dominio y mayor para la categoría de producto:
+el conjunto reparte la dependencia entre más variables, pero sigue anclado en
+la misma.
+
+\textbf{Costo computacional.} Los cinco entrenamientos completos, con sus
+seis modelos y el conjunto cada uno, suman 87~s en CPU (15 hilos); en el
+modelo de referencia CatBoost tarda 5,8~s, LightGBM 3,2~s y los demás menos
+de 3~s. La RNA tarda cerca de 100~s por semilla, el GP entre 50 y 85~s y el
+ANFIS unos 5~s. Las cuatro medidas provienen de máquinas y condiciones
+distintas y no constituyen un \textit{benchmark} controlado.
+
+\subsection{Figuras}
+
+La Fig.~\ref{fig:comparacion} resume la comparación en PR-AUC, ROC-AUC y
+Recall@20\,\% con la desviación estándar entre semillas como barra de error.
+Las Figs.~\ref{fig:modelos} y \ref{fig:ganancia} las exporta el
+\textit{notebook} ejecutado; ninguna procede de una prueba de humo.
+
+\begin{figure*}[htbp]
+\centering
+\includegraphics[width=0.72\textwidth]{ml_comparacion_cuatro_modelos.png}
+\caption{Comparación en el conjunto de prueba, por artículo: media y
+desviación estándar sobre cinco semillas del conjunto clásico, el ANFIS, la
+RNA y el GP sobre el mismo mes de prueba. Las barras de error de las tres
+primeras técnicas son menores que el grosor de la línea.}
+\label{fig:comparacion}
+\end{figure*}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{ml_pr_auc_por_modelo.png}
+\caption{PR-AUC en el conjunto de prueba de cada modelo individual y del
+conjunto ponderado: media y desviación estándar sobre cinco semillas. La
+línea discontinua es la tasa de positivos (0,312), el valor de un orden
+aleatorio.}
+\label{fig:modelos}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{ml_curva_ganancia.png}
+\caption{Pérdidas capturadas según la fracción revisada para el modelo de
+referencia (semilla 43) en el mes de prueba. El orden perfecto está acotado
+por la tasa de positivos de la muestra (0,312).}
+\label{fig:ganancia}
+\end{figure}
+
+\section{Impactos éticos y sociales}
+
+\textbf{Correlación, no causalidad.} Las variables de mayor peso son el
+dominio del producto, la cantidad de artículos, la instalación, la categoría
+y la marca. Un puntaje alto no indica que la instalación o el vendedor sean
+responsables; refleja el historial agregado de una categoría tal como lo
+aprendió el árbol. El agente se plantea como apoyo a la priorización humana
+y nunca como mecanismo automático de sanción a instalaciones, vendedores o
+transportistas.
+
+\textbf{Sesgo heredado y artefactos de extracción.} Si la base histórica
+contiene artefactos, el modelo los reproduce con apariencia de evidencia. El
+caso de \col{LG_REGION} ya demostró que una taxonomía puede codificar la
+etiqueta; la sospecha equivalente sobre \col{DOM_DOMAIN_ID} (seis valores con
+100\,\% de pérdida y 200 a 834 filas cada uno) explica con toda probabilidad
+la Precision@1\,\% perfecta y la tasa de falsos positivos nula en ese umbral:
+una categoría frecuente y 100\,\% perdida es exactamente lo primero que un
+árbol aprende, y CatBoost, con sus estadísticas de la etiqueta, la aísla sin
+error. Los árboles no hacen visible el artefacto como lo hacía la regla 8 del
+ANFIS; lo delatan solo la importancia por permutación y la precisión
+perfecta en la cima. Eso obliga a investigar el artefacto en la fuente antes
+de operar.
+
+\textbf{Opacidad relativa y automatización.} Un conjunto de miles de árboles
+no ofrece la fórmula del GP ni las reglas del ANFIS. Su explicación se limita
+a importancias globales y, en despliegue, a atribuciones locales a
+posteriori. La facilidad con que AutoGluon produce este resultado (seis
+líneas de configuración, 17~s por semilla) es también un riesgo: tienta a
+saltar la auditoría de los datos que las entregas anteriores hicieron a
+mano. Este artículo hereda esa auditoría; un uso nuevo del mismo marco sobre
+otra extracción tendría que repetirla.
+
+\textbf{Confidencialidad y efecto sobre la revisión.} El \textit{notebook}
+versionado muestra solo agregados (métricas, pesos, importancias) y ningún
+identificador de envío. Además, una lista priorizada concentra la atención
+en una fracción de los envíos: con Recall@20\,\% de 0,530, casi la mitad de
+las pérdidas quedaría fuera de una revisión del 20\,\%, y el puntaje debe
+complementar, no sustituir, los controles existentes.
+
+\section{Resultados y criterios de comparación}
+
+\textbf{Desempeño predictivo.} El conjunto clásico supera a las tres técnicas
+anteriores: +0,026 de PR-AUC y +0,018 de ROC-AUC sobre el ANFIS, +0,029 y
++0,017 sobre la RNA, +0,140 y +0,067 sobre el GP, todas por encima de la
+dispersión entre semillas. La peor semilla del conjunto (0,7781) supera a la
+mejor del ANFIS (0,7546) y de la RNA. CatBoost solo, sin el conjunto, ya
+supera a la RNA y al ANFIS (0,767).
+
+\textbf{Calidad de la priorización.} En la cima del ranking (1\,\% y 5\,\%)
+las tres técnicas con salida en $[0,1]$ están en el techo y empatan; la
+ventaja del conjunto aparece en el 10\,\% (0,312 frente a 0,311 y 0,302) y
+sobre todo en el 20\,\% (0,530 frente a 0,503 y 0,506), con mayor precisión
+en ambos cortes. Es la franja que importa en operación cuando la capacidad
+de revisión supera el puñado de casos que el artefacto de dominio resuelve
+por sí solo.
+
+\textbf{Lectura por familia.} La diferencia entre familias (0,12 de PR-AUC
+entre CatBoost y el bosque aleatorio) es mayor que la diferencia entre
+técnicas (0,03 entre el conjunto y la RNA), y se explica por el tratamiento
+de las categóricas y no por la capacidad de cada algoritmo: las dos familias
+con categóricas nativas ocupan los dos primeros lugares, la lineal con
+\textit{one-hot} casi completo el tercero, y las tres con codificación
+truncada o arbitraria los últimos. Que la regresión logística quede a 0,027
+de CatBoost indica que gran parte de la señal disponible es aditiva en las
+categorías; los árboles ganan por las interacciones restantes, no por
+capturar una estructura muy distinta.
+
+\textbf{Interpretabilidad.} El conjunto es el menos legible de los cuatro
+enfoques: no tiene la fórmula del GP ni las reglas del ANFIS, y sus
+importancias son globales. A cambio es el más fácil de reproducir, de
+mantener y de auditar como caja negra, porque su construcción no tiene
+decisiones de diseño propias del proyecto más allá de la lista de modelos.
+
+\textbf{Costo computacional.} Unos 17~s por semilla para seis modelos y el
+conjunto, sin GPU; es la técnica más barata después del ANFIS por modelo,
+pero la más barata por punto de PR-AUC. Son medidas de contexto, no un
+\textit{benchmark} controlado.
+
+\textbf{Estabilidad entre semillas.} El conjunto es la técnica más estable
+de las cuatro (desviación de PR-AUC de 0,0008, frente a 0,0012 del ANFIS,
+0,0020 de la RNA y 0,0338 del GP). Dos de sus seis modelos son deterministas
+con los parámetros por defecto, y CatBoost, que domina el conjunto, varía
+0,0012 entre semillas.
+
+\textbf{Dependencia de \col{DOM_DOMAIN_ID}.} Las cuatro técnicas dependen
+del dominio: caída de 0,173 en el conjunto, 0,247 en el ANFIS y 0,197 en la
+RNA al permutarlo, y 0,063 en el GP al retirarlo. El conjunto es el que
+menos depende de esa sola variable y el que más reparte entre instalación,
+categoría y marca; la permutación mide dependencia, no causalidad, y no
+descarta que esas otras categóricas conserven una señal correlacionada con
+el mismo artefacto.
+
+\section{Conclusiones y trabajo futuro}
+
+Una línea base de algoritmos clásicos (tres \textit{gradient boosting}, dos
+\textit{bagging} y una regresión logística, con la configuración por defecto
+de AutoGluon y sin redes neuronales), evaluada con información disponible
+solo al crear el envío y bajo el mismo protocolo temporal que la red
+neuronal, el clasificador simbólico y el sistema neuro-difuso, ordena el
+riesgo de pérdida mejor que las tres (PR-AUC de 0,779~$\pm$~0,001 frente a
+0,753 del ANFIS, 0,750 de la RNA y 0,639 del GP; ROC-AUC de 0,841 frente a
+0,823, 0,824 y 0,773), con la menor dispersión entre semillas y unos 17~s de
+entrenamiento por semilla. La respuesta a la pregunta de la entrega es
+clara: el nivel de referencia que las técnicas anteriores debían superar
+está en 0,78 de PR-AUC, y ninguna lo alcanzó. Eso no desautoriza a la RNA,
+el GP o el ANFIS, cada uno con su aportación de legibilidad o de
+representación; sitúa su desempeño en contexto.
+
+El resultado metodológico tiene dos lecturas. La primera es la ya conocida:
+con limpieza, partición y métricas copiadas literalmente del protocolo de la
+RNA y cinco semillas, la comparación entre técnicas es directa y la
+diferencia observada es creíble, aunque no sea una prueba de significancia
+ni de generalización a otras cohortes. La segunda es nueva: la brecha entre
+familias de árboles (0,12 de PR-AUC) la explica el tratamiento de las
+categóricas de alta cardinalidad, no el algoritmo; cualquier comparación
+futura que cambie ese tratamiento sin declararlo compara otra cosa.
+
+El trabajo futuro inmediato sigue siendo auditar \col{DOM_DOMAIN_ID} en la
+fuente, pues condiciona a las cuatro técnicas, y repetir el conjunto sin esa
+variable como ablación. Después: dar a XGBoost y a los \textit{bagging} un
+tratamiento nativo o codificado por tasa de las categóricas para comprobar
+que la brecha desaparece; explorar en validación el presupuesto que esta
+entrega no usó (\textit{bagging} con pliegues, apilamiento de dos niveles,
+búsqueda de hiperparámetros) para acotar por arriba lo que estas familias
+pueden dar; y, como cierre del proyecto, evaluar un ensamble que combine el
+conjunto clásico, la RNA, el ANFIS y el árbol simbólico con este mismo
+protocolo, para saber si las técnicas más legibles aportan algo que los
+árboles no capturan.
+
+\IEEEtriggeratref{14}
+\begin{thebibliography}{00}
+\bibitem{bortolini} M. Bortolini \textit{et al.}, ``A deep learning approach to
+predict supply chain delivery delay risk based on macroeconomic indicators: A
+case study in the automotive sector,'' \textit{Applied Sciences}, vol. 14,
+no. 11, art. 4688, 2024, doi: 10.3390/app14114688.
+\bibitem{ye} B. Ye, J. Zuo, X. Zhao y L. Luo, ``Research on the express
+delivery delay prediction based on neural network in the background of big
+data,'' en \textit{Proc. 6th Int. Conf. Electronic, Mechanical, Information
+and Management Society}, 2016, pp. 1449--1454, doi: 10.2991/emim-16.2016.294.
+\bibitem{nezamoddini} N. Nezamoddini, A. Gholami y F. Aqlan, ``A risk-based
+optimization framework for integrated supply chains using genetic algorithm
+and artificial neural networks,'' \textit{Int. J. Production Economics},
+art. 107569, 2020, doi: 10.1016/j.ijpe.2019.107569.
+\bibitem{ifac2022} D. Wani, R. Singh, V. B. Khanapuri y M. K. Tiwari,
+``Delay prediction to mitigate e-commerce supplier
+disruptions using voting mechanism,'' \textit{IFAC-PapersOnLine}, vol. 55,
+no. 10, pp. 731--736, 2022, doi: 10.1016/j.ifacol.2022.09.495.
+\bibitem{grinsztajn} L. Grinsztajn, E. Oyallon y G. Varoquaux, ``Why do
+tree-based models still outperform deep learning on typical tabular data?,''
+en \textit{Advances in Neural Information Processing Systems}, vol. 35,
+2022, doi: 10.48550/arXiv.2207.08815.
+\bibitem{shwartz} R. Shwartz-Ziv y A. Armon, ``Tabular data: Deep learning is
+not all you need,'' \textit{Information Fusion}, vol. 81, pp. 84--90, 2022,
+doi: 10.1016/j.inffus.2021.11.011.
+\bibitem{informe_rna} K. Bueno S. y L. Portela L., ``RiskShip: Priorización
+inteligente de envíos con riesgo de falla. Solución con redes neuronales,''
+informe de proyecto, Pontificia Universidad Javeriana, Bogotá, 2026.
+\bibitem{paper_gp} K. Bueno S. y L. Portela L., ``RiskShip: Priorización
+inteligente de envíos con riesgo de falla. Solución con programación
+genética,'' artículo de proyecto, Pontificia Universidad Javeriana, Bogotá,
+2026.
+\bibitem{paper_anfis} K. Bueno S. y L. Portela L., ``RiskShip: Priorización
+inteligente de envíos con riesgo de falla. Solución con un sistema
+neuro-difuso (ANFIS),'' artículo de proyecto, Pontificia Universidad
+Javeriana, Bogotá, 2026.
+\bibitem{autogluon} N. Erickson \textit{et al.}, ``AutoGluon-Tabular: Robust
+and accurate AutoML for structured data,'' preimpresión arXiv:2003.06505,
+2020, doi: 10.48550/arXiv.2003.06505.
+\bibitem{breiman} L. Breiman, ``Random forests,'' \textit{Machine Learning},
+vol. 45, no. 1, pp. 5--32, 2001, doi: 10.1023/A:1010933404324.
+\bibitem{geurts} P. Geurts, D. Ernst y L. Wehenkel, ``Extremely randomized
+trees,'' \textit{Machine Learning}, vol. 63, no. 1, pp. 3--42, 2006,
+doi: 10.1007/s10994-006-6226-1.
+\bibitem{xgboost} T. Chen y C. Guestrin, ``XGBoost: A scalable tree boosting
+system,'' en \textit{Proc. 22nd ACM SIGKDD Int. Conf. Knowledge Discovery
+and Data Mining}, 2016, pp. 785--794, doi: 10.1145/2939672.2939785.
+\bibitem{lightgbm} G. Ke \textit{et al.}, ``LightGBM: A highly efficient
+gradient boosting decision tree,'' en \textit{Advances in Neural Information
+Processing Systems}, vol. 30, 2017, pp. 3146--3154.
+\bibitem{catboost} L. Prokhorenkova, G. Gusev, A. Vorobev, A. V. Dorogush y
+A. Gulin, ``CatBoost: Unbiased boosting with categorical features,'' en
+\textit{Advances in Neural Information Processing Systems}, vol. 31, 2018,
+doi: 10.48550/arXiv.1706.09516.
+\bibitem{mcelfresh} D. McElfresh \textit{et al.}, ``When do neural nets
+outperform boosted trees on tabular data?,'' en \textit{Advances in Neural
+Information Processing Systems}, vol. 36, 2023,
+doi: 10.48550/arXiv.2305.02997.
+\bibitem{micci} D. Micci-Barreca, ``A preprocessing scheme for
+high-cardinality categorical attributes in classification and prediction
+problems,'' \textit{ACM SIGKDD Explorations Newsletter}, vol. 3, no. 1,
+pp. 27--32, 2001, doi: 10.1145/507533.507538.
+\bibitem{sklearn} F. Pedregosa \textit{et al.}, ``Scikit-learn: Machine
+learning in Python,'' \textit{J. Machine Learning Research}, vol. 12,
+pp. 2825--2830, 2011.
+\bibitem{caruana} R. Caruana, A. Niculescu-Mizil, G. Crew y A. Ksikes,
+``Ensemble selection from libraries of models,'' en \textit{Proc. 21st Int.
+Conf. Machine Learning (ICML)}, 2004, doi: 10.1145/1015330.1015432.
+\bibitem{delgado} M. Fernández-Delgado, E. Cernadas, S. Barro y D. Amorim,
+``Do we need hundreds of classifiers to solve real world classification
+problems?,'' \textit{J. Machine Learning Research}, vol. 15,
+pp. 3133--3181, 2014.
+\bibitem{deleeuw} J. de Leeuw, Z. Bukhsh y Y. Zhang, ``Parcel loss prediction
+in last-mile delivery: Deep and non-deep approaches with insights from
+explainable AI,'' preimpresión arXiv:2310.16602, 2023,
+doi: 10.48550/arXiv.2310.16602.
+\bibitem{zhang2026} Y. Zhang, Y. Wang y Y. Wang, ``A deep tabular learning
+framework for e-commerce delivery delay prediction and cost-sensitive
+operational risk mitigation,'' \textit{Algorithms}, vol. 19, no. 7, art. 597,
+2026, doi: 10.3390/a19070597.
+\bibitem{davis} J. Davis y M. Goadrich, ``The relationship between
+precision-recall and ROC curves,'' en \textit{Proc. 23rd Int. Conf. Machine
+Learning (ICML)}, 2006, pp. 233--240, doi: 10.1145/1143844.1143874.
+\bibitem{saito} T. Saito y M. Rehmsmeier, ``The precision-recall plot is more
+informative than the ROC plot when evaluating binary classifiers on imbalanced
+datasets,'' \textit{PLoS ONE}, vol. 10, no. 3, art. e0118432, 2015.
+\bibitem{kaufman} S. Kaufman, S. Rosset, C. Perlich y O. Stitelman, ``Leakage
+in data mining: Formulation, detection, and avoidance,'' \textit{ACM Trans.
+Knowl. Discov. Data}, vol. 6, no. 4, art. 15, pp. 1--21, 2012,
+doi: 10.1145/2382577.2382579.
+\end{thebibliography}
+
+\end{document}
